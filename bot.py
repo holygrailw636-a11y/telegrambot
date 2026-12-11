@@ -11,6 +11,7 @@ Commands:
   /search <words>       Search names, notes and tags
   /get <id>             Send an item back to you
   /tag <id> <tags...>   Replace the tags on an item
+  /setid <id> <name>    Give an item a custom id ("-" clears it)
   /delete <id>          Delete from the channel and the index
   /stats                Totals by type
   /help                 Show this help
@@ -78,6 +79,14 @@ def init_db():
             )
             """
         )
+        # Custom ids (aliases). Added via migration so existing databases keep working.
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)")]
+        if "alias" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN alias TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_alias "
+            "ON items(alias COLLATE NOCASE) WHERE alias IS NOT NULL"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -131,8 +140,9 @@ def extract_tags(text: str) -> str:
 
 def fmt_row(r) -> str:
     tags = f"  🏷 {html.escape(r['tags'])}" if r["tags"] else ""
+    alias = f" (<code>{html.escape(r['alias'])}</code>)" if r["alias"] else ""
     return (
-        f"<b>#{r['id']}</b> · {r['kind']} · {html.escape(r['name'])} "
+        f"<b>#{r['id']}</b>{alias} · {r['kind']} · {html.escape(r['name'])} "
         f"({human_size(r['size'])}){tags}"
     )
 
@@ -143,11 +153,19 @@ async def reply(update: Update, text: str):
     )
 
 
-def parse_id(context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return None
-    arg = context.args[0].lstrip("#")
-    return int(arg) if arg.isdigit() else None
+# Custom ids must start with a letter so they can never clash with numeric ids.
+ALIAS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+
+def find_item(ref: str):
+    """Look an item up by numeric id or by custom id (case-insensitive)."""
+    ref = ref.lstrip("#")
+    with closing(db()) as conn:
+        if ref.isdigit():
+            return conn.execute("SELECT * FROM items WHERE id = ?", (int(ref),)).fetchone()
+        return conn.execute(
+            "SELECT * FROM items WHERE alias = ? COLLATE NOCASE", (ref,)
+        ).fetchone()
 
 
 # --------------------------------------------------------------------------
@@ -159,11 +177,14 @@ HELP = (
     "private channel.\n\n"
     "/list [page] – browse items\n"
     "/search &lt;words&gt; – search names, notes, tags\n"
-    "/get &lt;id&gt; – send an item back\n"
+    "/get &lt;id or custom id&gt; – send an item back\n"
     "/tag &lt;id&gt; &lt;tags…&gt; – replace tags\n"
+    "/setid &lt;id&gt; &lt;name&gt; – give an item a custom id (<code>-</code> clears it)\n"
     "/delete &lt;id&gt; – remove from channel and index\n"
     "/stats – totals by type\n\n"
-    "Hashtags in a caption become tags."
+    "Hashtags in a caption become tags. Add <code>id:myname</code> to a caption "
+    "to set a custom id when saving.\n"
+    "Anywhere an id is accepted, a custom id works too."
 )
 
 
@@ -198,9 +219,10 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "Usage: /search &lt;words&gt;")
         return
     clause = " AND ".join(
-        ["(LOWER(name) LIKE ? OR LOWER(note) LIKE ? OR LOWER(tags) LIKE ?)"] * len(words)
+        ["(LOWER(name) LIKE ? OR LOWER(note) LIKE ? OR LOWER(tags) LIKE ? "
+         "OR LOWER(COALESCE(alias, '')) LIKE ?)"] * len(words)
     )
-    params = [f"%{w}%" for w in words for _ in range(3)]
+    params = [f"%{w}%" for w in words for _ in range(4)]
     with closing(db()) as conn:
         rows = conn.execute(
             f"SELECT * FROM items WHERE {clause} ORDER BY id DESC LIMIT 30", params
@@ -213,12 +235,10 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def cmd_get(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    item_id = parse_id(context)
-    if item_id is None:
-        await reply(update, "Usage: /get &lt;id&gt;")
+    if not context.args:
+        await reply(update, "Usage: /get &lt;id or custom id&gt;")
         return
-    with closing(db()) as conn:
-        row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = find_item(context.args[0])
     if not row:
         await reply(update, "No item with that id.")
         return
@@ -235,30 +255,66 @@ async def cmd_get(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def cmd_tag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    item_id = parse_id(context)
-    if item_id is None:
-        await reply(update, "Usage: /tag &lt;id&gt; &lt;tag1 tag2 …&gt;")
+    if not context.args:
+        await reply(update, "Usage: /tag &lt;id or custom id&gt; &lt;tag1 tag2 …&gt;")
+        return
+    row = find_item(context.args[0])
+    if not row:
+        await reply(update, "No item with that id.")
         return
     tags = " ".join(sorted({t.lstrip("#").lower() for t in context.args[1:] if t.strip("#")}))
     with closing(db()) as conn, conn:
-        cur = conn.execute("UPDATE items SET tags = ? WHERE id = ?", (tags, item_id))
-    if cur.rowcount == 0:
+        conn.execute("UPDATE items SET tags = ? WHERE id = ?", (tags, row["id"]))
+    await reply(update, f"#{row['id']} tags: {html.escape(tags) or '(none)'}")
+
+
+@owner_only
+async def cmd_setid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await reply(
+            update,
+            "Usage: /setid &lt;id or custom id&gt; &lt;new custom id&gt;\n"
+            "Use <code>-</code> as the new id to clear it.",
+        )
+        return
+    row = find_item(context.args[0])
+    if not row:
         await reply(update, "No item with that id.")
+        return
+    new = context.args[1]
+    if new == "-":
+        value = None
+    elif ALIAS_RE.match(new):
+        value = new
     else:
-        await reply(update, f"#{item_id} tags: {html.escape(tags) or '(none)'}")
+        await reply(
+            update,
+            "Custom ids must start with a letter and use only letters, digits, "
+            "<code>-</code> or <code>_</code> (max 32 characters).",
+        )
+        return
+    try:
+        with closing(db()) as conn, conn:
+            conn.execute("UPDATE items SET alias = ? WHERE id = ?", (value, row["id"]))
+    except sqlite3.IntegrityError:
+        await reply(update, "That custom id is already taken.")
+        return
+    if value:
+        await reply(update, f"#{row['id']} is now <code>{html.escape(value)}</code>")
+    else:
+        await reply(update, f"Cleared the custom id on #{row['id']}.")
 
 
 @owner_only
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    item_id = parse_id(context)
-    if item_id is None:
-        await reply(update, "Usage: /delete &lt;id&gt;")
+    if not context.args:
+        await reply(update, "Usage: /delete &lt;id or custom id&gt;")
         return
-    with closing(db()) as conn:
-        row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = find_item(context.args[0])
     if not row:
         await reply(update, "No item with that id.")
         return
+    item_id = row["id"]
     note = ""
     try:
         await context.bot.delete_message(CHANNEL_ID, row["channel_msg_id"])
@@ -293,6 +349,9 @@ async def store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kind, name, size = describe(msg)
     note = msg.caption or (msg.text if kind == "text" else "") or ""
     tags = extract_tags(note)
+    # Optional custom id: put "id:myname" anywhere in the caption (or text).
+    m = re.search(r"(?:^|\s)id:([A-Za-z][A-Za-z0-9_-]{0,31})(?=\s|$)", note)
+    alias = m.group(1) if m else None
     try:
         # copy_message keeps the original content without a "forwarded from"
         # header and has no file-size download limit.
@@ -306,14 +365,27 @@ async def store(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             "Check the bot is an admin of the channel with permission to post.")
         return
     with closing(db()) as conn, conn:
-        cur = conn.execute(
-            "INSERT INTO items (channel_msg_id, kind, name, note, tags, size) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (copied.message_id, kind, name, note, tags, size),
+        sql = (
+            "INSERT INTO items (channel_msg_id, kind, name, note, tags, size, alias) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)"
         )
+        taken = False
+        try:
+            cur = conn.execute(sql, (copied.message_id, kind, name, note, tags, size, alias))
+        except sqlite3.IntegrityError:  # custom id already in use
+            taken = True
+            cur = conn.execute(sql, (copied.message_id, kind, name, note, tags, size, None))
         item_id = cur.lastrowid
+    label = f"<b>#{item_id}</b>"
+    if alias and not taken:
+        label += f" (<code>{html.escape(alias)}</code>)"
     extra = f" · 🏷 {html.escape(tags)}" if tags else ""
-    await reply(update, f"Saved as <b>#{item_id}</b>{extra}")
+    warn = (
+        f"\n⚠️ Custom id <code>{html.escape(alias)}</code> is already taken, so it wasn't set."
+        if taken
+        else ""
+    )
+    await reply(update, f"Saved as {label}{extra}{warn}")
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -329,6 +401,7 @@ def main():
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("get", cmd_get))
     app.add_handler(CommandHandler("tag", cmd_tag))
+    app.add_handler(CommandHandler("setid", cmd_setid))
     app.add_handler(CommandHandler("delete", cmd_delete))
     app.add_handler(CommandHandler("stats", cmd_stats))
 
