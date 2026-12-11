@@ -289,7 +289,7 @@ async def cmd_setid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await reply(
             update,
-            "Custom ids must start with a letter and use only letters, digits, "
+            "Custom ids must start with a letter or a digit and use only letters, digits, "
             "<code>-</code> or <code>_</code> (max 32 characters).",
         )
         return
