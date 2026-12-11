@@ -154,7 +154,7 @@ async def reply(update: Update, text: str):
 
 
 # Custom ids must start with a letter so they can never clash with numeric ids.
-ALIAS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 
 def find_item(ref: str):
